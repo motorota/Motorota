@@ -20,6 +20,9 @@
   #results button{width:100%;text-align:left;font-size:14px;margin-top:4px}
   #results{max-height:30vh;overflow:auto}
   #status{font-size:14px;min-height:1.2em}
+  #turn{display:none;padding:12px;background:#ff7a00;color:#111;font-size:22px;font-weight:700}
+  body.riding #turn{display:block}
+  body.riding #top{display:none}
 </style>
 </head>
 <body>
@@ -30,6 +33,7 @@
   </div>
   <div id="results"></div>
 </div>
+<div id="turn"></div>
 <div id="map"></div>
 <div id="bottom">
   <div id="status">Konum bekleniyor…</div>
@@ -38,7 +42,9 @@
     <button id="fast" class="wide" disabled>Hızlı</button>
   </div>
   <div class="row">
-    <button id="follow" class="wide">Beni takip et</button>
+    <button id="home" class="wide">Ev</button>
+    <button id="work" class="wide">İş</button>
+    <button id="follow" class="main wide" disabled>▶ Başlat</button>
   </div>
 </div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -58,7 +64,7 @@ if (navigator.geolocation) {
     me = [p.coords.latitude, p.coords.longitude];
     if (!meMark) meMark = L.circleMarker(me, {radius:9, color:'#fff', fillColor:'#1a73e8', fillOpacity:1}).addTo(map);
     else meMark.setLatLng(me);
-    if (following) map.setView(me, 17);
+    if (following) { map.setView(me, 17); guide(p.coords.accuracy); }
     if (first) {
       if (dest) route();
       else { map.setView(me, 14); say('Gideceğin yeri yaz ya da haritaya uzun bas.'); }
@@ -114,12 +120,15 @@ async function fetchRoute(shortest) {
     locations: [{lat:me[0], lon:me[1]}, {lat:dest[0], lon:dest[1]}],
     costing: 'motorcycle',
     costing_options: {motorcycle: {shortest, use_trails: 0}},
-    units: 'kilometers'
+    units: 'kilometers',
+    language: 'tr-TR'
   };
   const res = await fetch('https://valhalla1.openstreetmap.de/route?json=' + encodeURIComponent(JSON.stringify(body)));
   if (!res.ok) throw new Error(res.status);
   const {trip} = await res.json();
-  return {km: trip.summary.length, min: trip.summary.time / 60, points: trip.legs.flatMap(l => decode(l.shape))};
+  const leg = trip.legs[0], points = decode(leg.shape), along = [0];
+  for (let i = 1; i < points.length; i++) along.push(along[i-1] + map.distance(points[i-1], points[i]));
+  return {km: trip.summary.length, min: trip.summary.time / 60, points, along, steps: leg.maneuvers || []};
 }
 
 async function route() {
@@ -129,7 +138,7 @@ async function route() {
   say('Rota hesaplanıyor…');
   Object.values(lines).forEach(l => l.remove());
   lines = {}; routes = {};
-  $('short').disabled = $('fast').disabled = true;
+  $('short').disabled = $('fast').disabled = $('follow').disabled = true;
   $('short').textContent = 'Kısa'; $('fast').textContent = 'Hızlı';
   try {
     // Ortak sunucu olduğu için istekleri sırayla ve aralıklı gönder
@@ -144,15 +153,16 @@ async function route() {
       $(key).disabled = false;
       $(key).textContent = `${key === 'short' ? 'Kısa' : 'Hızlı'}: ${r.km.toFixed(1)} km · ${Math.round(r.min)} dk`;
     }
+    $('follow').disabled = false;
     select(selected);
-    map.fitBounds(lines[selected].getBounds(), {padding:[20,20]});
+    if (!following) map.fitBounds(lines[selected].getBounds(), {padding:[20,20]});
     say('Süreler trafiksiz tahmindir. Tabelalara uy.');
   } catch { if (id === request) say('Rota alınamadı. Biraz sonra tekrar dene.');
     if (id === request) { $('short').disabled = false; $('short').textContent = 'Tekrar dene'; } }
 }
 
 function select(key) {
-  selected = key;
+  selected = key; spoken = {}; offCount = 0;
   for (const k in lines) {
     lines[k].setStyle(k === key ? {color:'#ff6a00', weight:7, opacity:1} : {color:'#555', weight:4, opacity:.6});
     $(k).classList.toggle('on', k === key);
@@ -162,18 +172,124 @@ function select(key) {
 $('short').onclick = () => routes.short ? select('short') : route();
 $('fast').onclick = () => select('fast');
 
-// Takip modu: haritayı ortala ve ekranı açık tut
+// Sürüş modu: sesli yönlendirme, sapınca yeni rota, ekran açık
+let spoken = {}, offCount = 0, lastReroute = 0, rerouting = false;
+
+function speak(text) {
+  if (!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'tr-TR';
+  speechSynthesis.speak(u);
+}
+
+// Konuma en yakın rota parçası: uzaklık (m) ve rota üzerinde gidilen yol (m)
+function locate(r) {
+  const k = Math.cos(me[0] * Math.PI / 180) * 111320;
+  const xy = p => [(p[1] - me[1]) * k, (p[0] - me[0]) * 111320];
+  let best = {off: Infinity, seg: 0, done: 0};
+  for (let i = 0; i < r.points.length - 1; i++) {
+    const [ax, ay] = xy(r.points[i]), [bx, by] = xy(r.points[i+1]);
+    const dx = bx - ax, dy = by - ay;
+    const t = Math.max(0, Math.min(1, -(ax*dx + ay*dy) / (dx*dx + dy*dy || 1)));
+    const off = Math.hypot(ax + t*dx, ay + t*dy);
+    if (off < best.off) best = {off, seg: i, done: r.along[i] + t * (r.along[i+1] - r.along[i])};
+  }
+  return best;
+}
+
+const nice = m => m >= 1000 ? (m/1000).toFixed(1) + ' km' : Math.max(10, Math.round(m/10)*10) + ' m';
+
+function guide(accuracy) {
+  const r = routes[selected];
+  if (!r || rerouting) return;
+  const here = locate(r);
+  const left = r.along[r.along.length - 1] - here.done;
+
+  if (map.distance(me, dest) < 35) {
+    speak('Hedefe ulaştınız.');
+    stopRide();
+    say('Hedefe ulaştın.');
+    return;
+  }
+  offCount = here.off > 60 && accuracy < 50 ? offCount + 1 : 0;
+  if (offCount >= 3 && Date.now() - lastReroute > 10000) { reroute(); return; }
+
+  const n = r.steps.findIndex((s, i) => i > 0 && s.begin_shape_index > here.seg);
+  if (n < 0) return;
+  const step = r.steps[n];
+  const d = r.along[step.begin_shape_index] - here.done;
+  $('turn').textContent = nice(d) + ' · ' + step.instruction;
+  say('Kalan ' + nice(left));
+  const text = step.verbal_pre_transition_instruction || step.instruction;
+  if (d < 50 && !spoken['near' + n]) { spoken['near' + n] = spoken['far' + n] = true; speak(text); }
+  else if (d < 300 && !spoken['far' + n]) { spoken['far' + n] = true; speak(nice(d).replace(' m', ' metre') + ' sonra. ' + text); }
+}
+
+async function reroute() {
+  rerouting = true; lastReroute = Date.now(); offCount = 0;
+  const id = ++request, key = selected;
+  $('turn').textContent = 'Yeni rota hesaplanıyor…';
+  speak('Yeni rota hesaplanıyor.');
+  try {
+    const r = await fetchRoute(key === 'short');
+    if (id === request) {
+      Object.values(lines).forEach(l => l.remove());
+      routes = {[key]: r};
+      lines = {[key]: L.polyline(r.points).addTo(map)};
+      const other = key === 'short' ? 'fast' : 'short';
+      $(other).disabled = true;
+      $(other).textContent = other === 'short' ? 'Kısa' : 'Hızlı';
+      $(key).textContent = `${key === 'short' ? 'Kısa' : 'Hızlı'}: ${r.km.toFixed(1)} km`;
+      select(key);
+    }
+  } catch { $('turn').textContent = 'Yeni rota alınamadı, tekrar denenecek.'; }
+  rerouting = false;
+}
+
 async function keepAwake() {
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
 }
-$('follow').onclick = () => {
-  following = !following;
-  $('follow').classList.toggle('on', following);
-  $('follow').textContent = following ? 'Takibi bırak' : 'Beni takip et';
-  if (following) { keepAwake(); if (me) map.setView(me, 17); }
-  else { wakeLock?.release(); wakeLock = null; }
-};
+function startRide() {
+  following = true; spoken = {};
+  document.body.classList.add('riding');
+  $('follow').textContent = '■ Bitir';
+  $('turn').textContent = 'Rotayı takip et';
+  $('home').disabled = $('work').disabled = true;
+  speak('Yönlendirme başladı.'); // Android'de ses ilk kez dokunuşla açılmalı
+  keepAwake();
+  map.invalidateSize();
+  map.setView(me, 17);
+}
+function stopRide() {
+  following = false;
+  document.body.classList.remove('riding');
+  $('follow').textContent = '▶ Başlat';
+  $('home').disabled = $('work').disabled = false;
+  wakeLock?.release(); wakeLock = null;
+  map.invalidateSize();
+}
+$('follow').onclick = () => following ? stopRide() : startRide();
 document.addEventListener('visibilitychange', () => { if (following && document.visibilityState === 'visible') keepAwake(); });
+
+// Ev ve İş: yalnızca bu telefonda saklanır
+const load = key => { try { return JSON.parse(localStorage.getItem('motorota-' + key)); } catch { return null; } };
+for (const [key, name] of [['home', 'Ev'], ['work', 'İş']]) {
+  const paint = () => $(key).textContent = load(key) ? name : name + ' +';
+  $(key).onclick = () => {
+    const saved = load(key);
+    if (saved) setDest(saved);
+    else if (dest) {
+      try { localStorage.setItem('motorota-' + key, JSON.stringify(dest)); say(name + ' kaydedildi. Silmek için düğmeye basılı tut.'); } catch { say('Kaydedilemedi.'); }
+      paint();
+    } else say('Önce hedefi seç, sonra ' + name + ' + düğmesine bas.');
+  };
+  $(key).oncontextmenu = e => {
+    e.preventDefault();
+    if (load(key) && confirm(name + ' adresi silinsin mi?')) { localStorage.removeItem('motorota-' + key); paint(); }
+  };
+  paint();
+}
 </script>
 </body>
 </html>
