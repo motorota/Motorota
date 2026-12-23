@@ -18,6 +18,7 @@
   .row>button.wide{flex:1}
   #wrap{flex:1;min-height:0;position:relative}
   #map{position:absolute;inset:0}
+  #bottom .row>button.wide{font-size:14px;padding:11px 4px}
   #tools{position:absolute;right:10px;bottom:28px;z-index:1000;display:flex;flex-direction:column;gap:8px}
   #tools button{min-width:56px;min-height:48px;font-weight:700;box-shadow:0 2px 8px #0008}
   #results button{width:100%;text-align:left;font-size:14px;margin-top:4px}
@@ -49,6 +50,8 @@
   <div class="row">
     <button id="short" class="wide" disabled>Kısa</button>
     <button id="fast" class="wide" disabled>Hızlı</button>
+    <button id="bridge" class="wide" disabled hidden>15 Temmuz</button>
+    <button id="fsm" class="wide" disabled hidden>FSM</button>
   </div>
   <div class="row">
     <button id="home" class="wide">Ev</button>
@@ -153,11 +156,26 @@ function decode(str) {
   return out;
 }
 
-async function fetchRoute(shortest) {
+const NAMES = {short: 'Kısa', fast: 'Hızlı', bridge: '15 Temmuz', fsm: 'FSM'};
+const BRIDGES = {bridge: {lat:41.0451, lon:29.0342}, fsm: {lat:41.0913, lon:29.0615}};
+const TOLL = {bridge: 25, fsm: 25}; // motosiklet, TL (2026)
+// Süre + mesafe + ücret: küçük olan daha iyi (10 TL = 1 dakika sayılır)
+const score = (key, r) => r.min + r.km * 0.5 + (TOLL[key] || 0) / 10;
+// Boğaz'ın hangi yakasında? (yaklaşık sınır)
+const asia = p => p[1] > 29.0 + (p[0] - 41.0) * 0.55;
+const crosses = () => asia(me) !== asia(dest);
+
+async function fetchRoute(key) {
+  const locations = [{lat:me[0], lon:me[1]}];
+  // Köprü seçeneği: köprü üzerinden geçmeye zorlar
+  if (BRIDGES[key] && crosses()) locations.push({...BRIDGES[key], type:'through', radius:60});
+  locations.push({lat:dest[0], lon:dest[1]});
+  // Köprü rotası araç kurallarıyla hesaplanır (motosiklet profili köprüyü seçmeyebiliyor)
+  const costing = BRIDGES[key] ? 'auto' : 'motorcycle';
   const body = {
-    locations: [{lat:me[0], lon:me[1]}, {lat:dest[0], lon:dest[1]}],
-    costing: 'motorcycle',
-    costing_options: {motorcycle: {shortest, use_trails: 0}},
+    locations,
+    costing,
+    costing_options: {[costing]: {shortest: key === 'short', use_trails: 0, use_ferry: 0, ...(crosses() ? {} : {use_tolls: 0})}},
     units: 'kilometers',
     language: 'tr-TR'
   };
@@ -176,27 +194,35 @@ async function route() {
   say('Rota hesaplanıyor…');
   Object.values(lines).forEach(l => l.remove());
   lines = {}; routes = {};
-  $('short').disabled = $('fast').disabled = $('follow').disabled = true;
-  $('short').textContent = 'Kısa'; $('fast').textContent = 'Hızlı';
+  $('short').disabled = $('fast').disabled = $('bridge').disabled = $('fsm').disabled = $('follow').disabled = true;
+  $('short').hidden = $('fast').hidden = crosses();
+  $('bridge').hidden = $('fsm').hidden = !crosses();
+  for (const k in NAMES) $(k).textContent = NAMES[k];
   try {
     // Ortak sunucu olduğu için istekleri sırayla ve aralıklı gönder
-    const short = await fetchRoute(true);
-    await new Promise(r => setTimeout(r, 1100));
-    const fast = await fetchRoute(false);
+    const keys = crosses() ? ['bridge', 'fsm'] : ['short', 'fast'];
+    const found = {};
+    for (const key of keys) {
+      if (key !== keys[0]) await new Promise(r => setTimeout(r, 1100));
+      if (id !== request) return;
+      try { found[key] = await fetchRoute(key); } catch {}
+    }
     if (id !== request) return;
-    routes = {short, fast};
-    for (const key of ['short', 'fast']) {
+    const best = Object.keys(found).sort((a, b) => score(a, found[a]) - score(b, found[b]))[0];
+    if (!best) throw new Error('rota yok');
+    routes = found; selected = best;
+    for (const key in routes) {
       const r = routes[key];
       lines[key] = L.polyline(r.points).addTo(map);
       $(key).disabled = false;
-      $(key).textContent = `${key === 'short' ? 'Kısa' : 'Hızlı'}: ${r.km.toFixed(1)} km · ${Math.round(r.min)} dk`;
+      $(key).textContent = `${key === best ? '★ ' : ''}${NAMES[key]}: ${r.km.toFixed(1)} km · ${Math.round(r.min)} dk${TOLL[key] ? ' · ' + TOLL[key] + ' TL' : ''}`;
     }
     $('follow').disabled = false;
     select(selected);
-    if (!following) map.fitBounds(lines[selected].getBounds(), {padding:[20,20]});
+    if (!following) map.fitBounds(lines[selected].getBounds(), {padding:[20,20], animate:false});
     say('Süreler trafiksiz tahmindir. Tabelalara uy.');
   } catch { if (id === request) say('Rota alınamadı. Biraz sonra tekrar dene.');
-    if (id === request) { $('short').disabled = false; $('short').textContent = 'Tekrar dene'; } }
+    if (id === request) { const k = crosses() ? 'bridge' : 'short'; $(k).disabled = false; $(k).textContent = 'Tekrar dene'; } }
 }
 
 function select(key) {
@@ -209,6 +235,8 @@ function select(key) {
 }
 $('short').onclick = () => routes.short ? select('short') : route();
 $('fast').onclick = () => select('fast');
+$('bridge').onclick = () => routes.bridge ? select('bridge') : route();
+$('fsm').onclick = () => select('fsm');
 
 // Sürüş modu: sesli yönlendirme, sapınca yeni rota, ekran açık
 let spoken = {}, offCount = 0, lastReroute = 0, rerouting = false;
@@ -270,15 +298,13 @@ async function reroute() {
   $('turn').textContent = 'Yeni rota hesaplanıyor…';
   speak('Yeni rota hesaplanıyor.');
   try {
-    const r = await fetchRoute(key === 'short');
+    const r = await fetchRoute(key);
     if (id === request) {
       Object.values(lines).forEach(l => l.remove());
       routes = {[key]: r};
       lines = {[key]: L.polyline(r.points).addTo(map)};
-      const other = key === 'short' ? 'fast' : 'short';
-      $(other).disabled = true;
-      $(other).textContent = other === 'short' ? 'Kısa' : 'Hızlı';
-      $(key).textContent = `${key === 'short' ? 'Kısa' : 'Hızlı'}: ${r.km.toFixed(1)} km`;
+      for (const k in NAMES) if (k !== key) { $(k).disabled = true; $(k).textContent = NAMES[k]; }
+      $(key).textContent = `${NAMES[key]}: ${r.km.toFixed(1)} km`;
       select(key);
     }
   } catch { $('turn').textContent = 'Yeni rota alınamadı, tekrar denenecek.'; }
@@ -297,7 +323,7 @@ function startRide() {
   speak('Yönlendirme başladı.'); // Android'de ses ilk kez dokunuşla açılmalı
   keepAwake();
   map.invalidateSize();
-  map.setZoom(17);
+  map.setView(me, 17, {animate:false});
   setCentered(true);
 }
 function stopRide() {
@@ -326,7 +352,7 @@ function setCentered(on) {
 }
 $('center').onclick = () => {
   if (!me) { say('Konum henüz bulunamadı.'); return; }
-  if (map.getZoom() < 15) map.setZoom(17);
+  if (map.getZoom() < 15) map.setView(me, 17, {animate:false});
   setCentered(true);
 };
 $('north').onclick = () => { setCentered(false); map.setBearing(0); };
