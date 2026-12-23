@@ -24,6 +24,8 @@
   #results button{width:100%;text-align:left;font-size:14px;margin-top:4px}
   #results{max-height:30vh;overflow:auto}
   #status{font-size:14px;min-height:1.2em}
+  #apps a{flex:1;text-align:center;font-size:14px;padding:9px;border:1px solid #444;border-radius:8px;color:#eee;text-decoration:none}
+  #apps[hidden],body.riding #apps{display:none}
   #turn{display:none;padding:12px;background:#ff7a00;color:#111;font-size:22px;font-weight:700}
   body.riding #turn{display:block}
   body.riding #top{display:none}
@@ -47,11 +49,16 @@
 </div>
 <div id="bottom">
   <div id="status">Konum bekleniyor…</div>
+  <div id="apps" class="row" hidden>
+    <a id="gmaps" target="_blank" rel="noopener">Google'da aç</a>
+    <a id="ymaps" target="_blank" rel="noopener">Yandex'te aç</a>
+  </div>
   <div class="row">
     <button id="short" class="wide" disabled>Kısa</button>
     <button id="fast" class="wide" disabled>Hızlı</button>
     <button id="bridge" class="wide" disabled hidden>15 Temmuz</button>
     <button id="fsm" class="wide" disabled hidden>FSM</button>
+    <button id="street" class="wide" disabled>Ara sokak</button>
   </div>
   <div class="row">
     <button id="home" class="wide">Ev</button>
@@ -110,6 +117,7 @@ async function photon(q) {
 }
 
 async function search() {
+  stopTyping();
   const q = $('q').value.trim();
   if (!q) return;
   $('results').replaceChildren();
@@ -126,13 +134,30 @@ async function search() {
     return;
   }
   say('Mahalleyi kontrol edip bir sonuç seç.');
-  for (const r of list) {
+  show(list);
+}
+function show(list) {
+  $('results').replaceChildren(...list.map(r => {
     const b = document.createElement('button');
     b.textContent = r.name;
-    b.onclick = () => { $('results').replaceChildren(); setDest(r.point); };
-    $('results').append(b);
-  }
+    b.onclick = () => { stopTyping(); $('q').value = r.name; $('q').blur(); $('results').replaceChildren(); setDest(r.point); };
+    return b;
+  }));
 }
+// Yazarken öneri (Photon bunun için uygun; Nominatim yalnızca Ara düğmesinde)
+let timer = null, typing = 0;
+function stopTyping() { clearTimeout(timer); typing++; }
+$('q').addEventListener('input', () => {
+  stopTyping();
+  const q = $('q').value.trim(), id = typing;
+  if (q.length < 3 || /^[\d(-]/.test(q) && q.includes(',')) { $('results').replaceChildren(); return; }
+  timer = setTimeout(async () => {
+    try {
+      const list = await photon(q);
+      if (id === typing) show(list);
+    } catch {}
+  }, 350);
+});
 $('search').onclick = search;
 $('q').addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
 map.on('contextmenu', e => setDest([e.latlng.lat, e.latlng.lng]));
@@ -141,6 +166,11 @@ function setDest(point) {
   dest = point;
   if (!destMark) destMark = L.marker(dest).addTo(map);
   else destMark.setLatLng(dest);
+  // Başlangıç verilmezse uygulamalar kendi konumunu kullanır
+  const to = dest[0].toFixed(6) + ',' + dest[1].toFixed(6);
+  $('gmaps').href = 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + to;
+  $('ymaps').href = 'https://yandex.com.tr/harita/?rtt=auto&rtext=~' + to;
+  $('apps').hidden = false;
   route();
 }
 
@@ -156,11 +186,13 @@ function decode(str) {
   return out;
 }
 
-const NAMES = {short: 'Kısa', fast: 'Hızlı', bridge: '15 Temmuz', fsm: 'FSM'};
+const NAMES = {short: 'Kısa', fast: 'Hızlı', bridge: '15 Temmuz', fsm: 'FSM', street: 'Ara sokak'};
 const BRIDGES = {bridge: {lat:41.0451, lon:29.0342}, fsm: {lat:41.0913, lon:29.0615}};
 const TOLL = {bridge: 25, fsm: 25}; // motosiklet, TL (2026)
-// Süre + mesafe + ücret: küçük olan daha iyi (10 TL = 1 dakika sayılır)
-const score = (key, r) => r.min + r.km * 0.5 + (TOLL[key] || 0) / 10;
+// Önce mesafe; süre yalnızca birbirine çok yakın rotalar arasında belirleyici (100 TL = 1 km)
+const score = (key, r) => r.km + (key === 'street' ? 0 : r.min * 0.05) + (TOLL[key] || 0) / 100;
+// Rahat sürüş: ara sokaklardan ve sık dönüşten kaçın
+const COMFORT = {use_living_streets: 0, maneuver_penalty: 20, service_penalty: 60};
 // Boğaz'ın hangi yakasında? (yaklaşık sınır)
 const asia = p => p[1] > 29.0 + (p[0] - 41.0) * 0.55;
 const crosses = () => asia(me) !== asia(dest);
@@ -168,14 +200,15 @@ const crosses = () => asia(me) !== asia(dest);
 async function fetchRoute(key) {
   const locations = [{lat:me[0], lon:me[1]}];
   // Köprü seçeneği: köprü üzerinden geçmeye zorlar
-  if (BRIDGES[key] && crosses()) locations.push({...BRIDGES[key], type:'through', radius:60});
+  const via = key === 'street' ? BRIDGES.bridge : BRIDGES[key];
+  if (via && crosses()) locations.push({...via, type:'through', radius:60});
   locations.push({lat:dest[0], lon:dest[1]});
   // Köprü rotası araç kurallarıyla hesaplanır (motosiklet profili köprüyü seçmeyebiliyor)
-  const costing = BRIDGES[key] ? 'auto' : 'motorcycle';
+  const costing = via && crosses() ? 'auto' : 'motorcycle';
   const body = {
     locations,
     costing,
-    costing_options: {[costing]: {shortest: key === 'short', use_trails: 0, use_ferry: 0, ...(crosses() ? {} : {use_tolls: 0})}},
+    costing_options: {[costing]: {...(key === 'street' ? {shortest: true} : {...COMFORT, use_highways: key === 'fast' ? 1 : 0.3}), use_trails: 0, use_ferry: 0, ...(crosses() ? {} : {use_tolls: 0})}},
     units: 'kilometers',
     language: 'tr-TR'
   };
@@ -194,13 +227,13 @@ async function route() {
   say('Rota hesaplanıyor…');
   Object.values(lines).forEach(l => l.remove());
   lines = {}; routes = {};
-  $('short').disabled = $('fast').disabled = $('bridge').disabled = $('fsm').disabled = $('follow').disabled = true;
+  $('short').disabled = $('fast').disabled = $('bridge').disabled = $('fsm').disabled = $('street').disabled = $('follow').disabled = true;
   $('short').hidden = $('fast').hidden = crosses();
   $('bridge').hidden = $('fsm').hidden = !crosses();
   for (const k in NAMES) $(k).textContent = NAMES[k];
   try {
     // Ortak sunucu olduğu için istekleri sırayla ve aralıklı gönder
-    const keys = crosses() ? ['bridge', 'fsm'] : ['short', 'fast'];
+    const keys = crosses() ? ['bridge', 'fsm', 'street'] : ['short', 'fast', 'street'];
     const found = {};
     for (const key of keys) {
       if (key !== keys[0]) await new Promise(r => setTimeout(r, 1100));
@@ -215,7 +248,7 @@ async function route() {
       const r = routes[key];
       lines[key] = L.polyline(r.points).addTo(map);
       $(key).disabled = false;
-      $(key).textContent = `${key === best ? '★ ' : ''}${NAMES[key]}: ${r.km.toFixed(1)} km · ${Math.round(r.min)} dk${TOLL[key] ? ' · ' + TOLL[key] + ' TL' : ''}`;
+      $(key).textContent = `${key === best ? '★ ' : ''}${NAMES[key]}: ${r.km.toFixed(1)} km${key === 'street' ? '' : ' · ' + Math.round(r.min) + ' dk'}${TOLL[key] || (key === 'street' && crosses()) ? ' · 25 TL' : ''}`;
     }
     $('follow').disabled = false;
     select(selected);
@@ -237,6 +270,7 @@ $('short').onclick = () => routes.short ? select('short') : route();
 $('fast').onclick = () => select('fast');
 $('bridge').onclick = () => routes.bridge ? select('bridge') : route();
 $('fsm').onclick = () => select('fsm');
+$('street').onclick = () => select('street');
 
 // Sürüş modu: sesli yönlendirme, sapınca yeni rota, ekran açık
 let spoken = {}, offCount = 0, lastReroute = 0, rerouting = false;
