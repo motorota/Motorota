@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MotoRota</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,sans-serif;height:100vh;height:100dvh;display:flex;flex-direction:column;background:#111;color:#eee}
+  #top,#bottom{padding:8px;display:flex;flex-direction:column;gap:6px}
+  .row{display:flex;gap:6px}
+  input,button{font-size:16px;padding:11px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+  input{flex:1;min-width:0}
+  button{cursor:pointer}
+  button.main{background:#ff7a00;border-color:#ff7a00;color:#111;font-weight:700}
+  button.on{border-color:#ff7a00;background:#3a2410}
+  .row>button.wide{flex:1}
+  #map{flex:1;min-height:0}
+  #results button{width:100%;text-align:left;font-size:14px;margin-top:4px}
+  #results{max-height:30vh;overflow:auto}
+  #status{font-size:14px;min-height:1.2em}
+</style>
+</head>
+<body>
+<div id="top">
+  <div class="row">
+    <input id="q" placeholder="Nereye? (ör. Kadıköy iskele)" enterkeyhint="search">
+    <button id="search" class="main">Ara</button>
+  </div>
+  <div id="results"></div>
+</div>
+<div id="map"></div>
+<div id="bottom">
+  <div id="status">Konum bekleniyor…</div>
+  <div class="row">
+    <button id="short" class="wide" disabled>Kısa</button>
+    <button id="fast" class="wide" disabled>Hızlı</button>
+  </div>
+  <div class="row">
+    <button id="follow" class="wide">Beni takip et</button>
+  </div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const map = L.map('map').setView([41.03, 29.0], 11);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap katkıda bulunanlar'}).addTo(map);
+
+let me = null, dest = null, meMark = null, destMark = null, following = false, wakeLock = null;
+let routes = {}, lines = {}, selected = 'short', request = 0;
+
+// Konum
+if (navigator.geolocation) {
+  navigator.geolocation.watchPosition(p => {
+    const first = !me;
+    me = [p.coords.latitude, p.coords.longitude];
+    if (!meMark) meMark = L.circleMarker(me, {radius:9, color:'#fff', fillColor:'#1a73e8', fillOpacity:1}).addTo(map);
+    else meMark.setLatLng(me);
+    if (following) map.setView(me, 17);
+    if (first) {
+      if (dest) route();
+      else { map.setView(me, 14); say('Gideceğin yeri yaz ya da haritaya uzun bas.'); }
+    }
+  }, () => say('Konum alınamadı. Konum iznini aç ve sayfayı yenile.'), {enableHighAccuracy:true, maximumAge:2000});
+} else say('Bu tarayıcı konum desteklemiyor.');
+
+// Arama (yalnızca düğmeyle: Nominatim otomatik tamamlamaya izin vermiyor)
+async function search() {
+  const q = $('q').value.trim();
+  if (!q) return;
+  say('Aranıyor…');
+  $('results').replaceChildren();
+  try {
+    const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=tr&accept-language=tr&viewbox=27.9,41.6,29.95,40.75&q=' + encodeURIComponent(q);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(res.status);
+    const list = await res.json();
+    say(list.length ? 'Bir sonuç seç.' : 'Sonuç yok. İlçe adıyla birlikte dene.');
+    for (const r of list) {
+      const b = document.createElement('button');
+      b.textContent = r.display_name;
+      b.onclick = () => { $('results').replaceChildren(); setDest([+r.lat, +r.lon]); };
+      $('results').append(b);
+    }
+  } catch { say('Arama başarısız. İnternetini kontrol edip tekrar dene.'); }
+}
+$('search').onclick = search;
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
+map.on('contextmenu', e => setDest([e.latlng.lat, e.latlng.lng]));
+
+function setDest(point) {
+  dest = point;
+  if (!destMark) destMark = L.marker(dest).addTo(map);
+  else destMark.setLatLng(dest);
+  route();
+}
+
+// Valhalla, shape alanını 6 ondalıklı polyline olarak döndürür
+function decode(str) {
+  let i = 0, lat = 0, lon = 0; const out = [];
+  const next = () => {
+    let shift = 0, value = 0, byte;
+    do { byte = str.charCodeAt(i++) - 63; value |= (byte & 31) << shift; shift += 5; } while (byte >= 32);
+    return value & 1 ? ~(value >> 1) : value >> 1;
+  };
+  while (i < str.length) { lat += next(); lon += next(); out.push([lat / 1e6, lon / 1e6]); }
+  return out;
+}
+
+async function fetchRoute(shortest) {
+  const body = {
+    locations: [{lat:me[0], lon:me[1]}, {lat:dest[0], lon:dest[1]}],
+    costing: 'motorcycle',
+    costing_options: {motorcycle: {shortest, use_trails: 0}},
+    units: 'kilometers'
+  };
+  const res = await fetch('https://valhalla1.openstreetmap.de/route?json=' + encodeURIComponent(JSON.stringify(body)));
+  if (!res.ok) throw new Error(res.status);
+  const {trip} = await res.json();
+  return {km: trip.summary.length, min: trip.summary.time / 60, points: trip.legs.flatMap(l => decode(l.shape))};
+}
+
+async function route() {
+  if (!dest) return;
+  if (!me) { say('Önce konumun bulunmalı…'); return; }
+  const id = ++request;
+  say('Rota hesaplanıyor…');
+  Object.values(lines).forEach(l => l.remove());
+  lines = {}; routes = {};
+  $('short').disabled = $('fast').disabled = true;
+  $('short').textContent = 'Kısa'; $('fast').textContent = 'Hızlı';
+  try {
+    // Ortak sunucu olduğu için istekleri sırayla ve aralıklı gönder
+    const short = await fetchRoute(true);
+    await new Promise(r => setTimeout(r, 1100));
+    const fast = await fetchRoute(false);
+    if (id !== request) return;
+    routes = {short, fast};
+    for (const key of ['short', 'fast']) {
+      const r = routes[key];
+      lines[key] = L.polyline(r.points).addTo(map);
+      $(key).disabled = false;
+      $(key).textContent = `${key === 'short' ? 'Kısa' : 'Hızlı'}: ${r.km.toFixed(1)} km · ${Math.round(r.min)} dk`;
+    }
+    select(selected);
+    map.fitBounds(lines[selected].getBounds(), {padding:[20,20]});
+    say('Süreler trafiksiz tahmindir. Tabelalara uy.');
+  } catch { if (id === request) say('Rota alınamadı. Biraz sonra tekrar dene.');
+    if (id === request) { $('short').disabled = false; $('short').textContent = 'Tekrar dene'; } }
+}
+
+function select(key) {
+  selected = key;
+  for (const k in lines) {
+    lines[k].setStyle(k === key ? {color:'#ff6a00', weight:7, opacity:1} : {color:'#555', weight:4, opacity:.6});
+    $(k).classList.toggle('on', k === key);
+  }
+  lines[key]?.bringToFront();
+}
+$('short').onclick = () => routes.short ? select('short') : route();
+$('fast').onclick = () => select('fast');
+
+// Takip modu: haritayı ortala ve ekranı açık tut
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+}
+$('follow').onclick = () => {
+  following = !following;
+  $('follow').classList.toggle('on', following);
+  $('follow').textContent = following ? 'Takibi bırak' : 'Beni takip et';
+  if (following) { keepAwake(); if (me) map.setView(me, 17); }
+  else { wakeLock?.release(); wakeLock = null; }
+};
+document.addEventListener('visibilitychange', () => { if (following && document.visibilityState === 'visible') keepAwake(); });
+</script>
+</body>
+</html>
