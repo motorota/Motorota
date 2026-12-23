@@ -16,7 +16,10 @@
   button.main{background:#ff7a00;border-color:#ff7a00;color:#111;font-weight:700}
   button.on{border-color:#ff7a00;background:#3a2410}
   .row>button.wide{flex:1}
-  #map{flex:1;min-height:0}
+  #wrap{flex:1;min-height:0;position:relative}
+  #map{position:absolute;inset:0}
+  #tools{position:absolute;right:10px;bottom:28px;z-index:1000;display:flex;flex-direction:column;gap:8px}
+  #tools button{min-width:56px;min-height:48px;font-weight:700;box-shadow:0 2px 8px #0008}
   #results button{width:100%;text-align:left;font-size:14px;margin-top:4px}
   #results{max-height:30vh;overflow:auto}
   #status{font-size:14px;min-height:1.2em}
@@ -34,7 +37,13 @@
   <div id="results"></div>
 </div>
 <div id="turn"></div>
-<div id="map"></div>
+<div id="wrap">
+  <div id="map"></div>
+  <div id="tools">
+    <button id="north" aria-label="Kuzeyi yukarı al">K ↑</button>
+    <button id="center">◎ Ortala</button>
+  </div>
+</div>
 <div id="bottom">
   <div id="status">Konum bekleniyor…</div>
   <div class="row">
@@ -48,10 +57,11 @@
   </div>
 </div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate-src.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const say = t => $('status').textContent = t;
-const map = L.map('map').setView([41.03, 29.0], 11);
+const map = L.map('map', {rotate:true, touchRotate:true, rotateControl:false, bearing:0}).setView([41.03, 29.0], 11);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap katkıda bulunanlar'}).addTo(map);
 
 let me = null, dest = null, meMark = null, destMark = null, following = false, wakeLock = null;
@@ -64,7 +74,11 @@ if (navigator.geolocation) {
     me = [p.coords.latitude, p.coords.longitude];
     if (!meMark) meMark = L.circleMarker(me, {radius:9, color:'#fff', fillColor:'#1a73e8', fillOpacity:1}).addTo(map);
     else meMark.setLatLng(me);
-    if (following) { map.setView(me, 17); guide(p.coords.accuracy); }
+    // Hareket halindeyken yön GPS'ten alınır (tutucuda pusula şaşabilir)
+    moving = p.coords.speed > 2 && Number.isFinite(p.coords.heading);
+    if (moving) heading = p.coords.heading;
+    recenter();
+    if (following) guide(p.coords.accuracy);
     if (first) {
       if (dest) route();
       else { map.setView(me, 14); say('Gideceğin yeri yaz ya da haritaya uzun bas.'); }
@@ -73,24 +87,48 @@ if (navigator.geolocation) {
 } else say('Bu tarayıcı konum desteklemiyor.');
 
 // Arama (yalnızca düğmeyle: Nominatim otomatik tamamlamaya izin vermiyor)
+async function getJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(res.status);
+  return res.json();
+}
+async function nominatim(q) {
+  const list = await getJson('https://nominatim.openstreetmap.org/search?format=json&limit=8&countrycodes=tr&accept-language=tr&viewbox=27.9,41.6,29.95,40.75&q=' + encodeURIComponent(q));
+  return list.map(r => ({name: r.display_name, point: [+r.lat, +r.lon]}));
+}
+// İkinci arama servisi: yazım farklarına daha toleranslı
+async function photon(q) {
+  const c = me || [41.03, 29.18];
+  const data = await getJson(`https://photon.komoot.io/api/?limit=8&lat=${c[0]}&lon=${c[1]}&q=` + encodeURIComponent(q));
+  return data.features.filter(f => f.properties.countrycode === 'TR').map(f => {
+    const a = f.properties;
+    return {name: [a.name, a.street, a.district, a.city || a.county].filter(Boolean).join(', '), point: [f.geometry.coordinates[1], f.geometry.coordinates[0]]};
+  });
+}
+
 async function search() {
   const q = $('q').value.trim();
   if (!q) return;
-  say('Aranıyor…');
   $('results').replaceChildren();
-  try {
-    const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=tr&accept-language=tr&viewbox=27.9,41.6,29.95,40.75&q=' + encodeURIComponent(q);
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(res.status);
-    const list = await res.json();
-    say(list.length ? 'Bir sonuç seç.' : 'Sonuç yok. İlçe adıyla birlikte dene.');
-    for (const r of list) {
-      const b = document.createElement('button');
-      b.textContent = r.display_name;
-      b.onclick = () => { $('results').replaceChildren(); setDest([+r.lat, +r.lon]); };
-      $('results').append(b);
-    }
-  } catch { say('Arama başarısız. İnternetini kontrol edip tekrar dene.'); }
+  // Google Haritalar'dan kopyalanan koordinat: 41.0123, 29.1234
+  const xy = q.match(/^\(?\s*(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)\s*\)?$/);
+  if (xy) { setCentered(false); setDest([+xy[1], +xy[2]]); map.setView(dest, 16); return; }
+  say('Aranıyor…');
+  const clean = q.replace(/(^|\s)(mahallesi|mahalle|mah\.?|mh\.?)(?=\s|,|$)/gi, ' ').replace(/(^|\s)(sk|sok)\.?(?=\s|,|$)/gi, '$1Sokak').replace(/\s+/g, ' ').trim();
+  let list = [], failed = 0;
+  try { list = await nominatim(clean); } catch { failed++; }
+  if (!list.length) try { list = await photon(clean); } catch { failed++; }
+  if (!list.length) {
+    say(failed === 2 ? 'Arama başarısız. İnternetini kontrol et.' : 'Bulunamadı. Haritada o noktaya uzun bas ya da koordinat yapıştır.');
+    return;
+  }
+  say('Mahalleyi kontrol edip bir sonuç seç.');
+  for (const r of list) {
+    const b = document.createElement('button');
+    b.textContent = r.name;
+    b.onclick = () => { $('results').replaceChildren(); setDest(r.point); };
+    $('results').append(b);
+  }
 }
 $('search').onclick = search;
 $('q').addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
@@ -259,7 +297,8 @@ function startRide() {
   speak('Yönlendirme başladı.'); // Android'de ses ilk kez dokunuşla açılmalı
   keepAwake();
   map.invalidateSize();
-  map.setView(me, 17);
+  map.setZoom(17);
+  setCentered(true);
 }
 function stopRide() {
   following = false;
@@ -271,6 +310,37 @@ function stopRide() {
 }
 $('follow').onclick = () => following ? stopRide() : startRide();
 document.addEventListener('visibilitychange', () => { if (following && document.visibilityState === 'visible') keepAwake(); });
+
+// Ortala: konumu ortaya alır, haritayı gidiş / telefon yönüne çevirir
+let centered = false, heading = null, moving = false;
+
+function recenter() {
+  if (!centered || !me) return;
+  if (heading !== null) map.setBearing((360 - heading) % 360);
+  map.setView(me, map.getZoom(), {animate:false});
+}
+function setCentered(on) {
+  centered = on;
+  $('center').classList.toggle('on', on);
+  recenter();
+}
+$('center').onclick = () => {
+  if (!me) { say('Konum henüz bulunamadı.'); return; }
+  if (map.getZoom() < 15) map.setZoom(17);
+  setCentered(true);
+};
+$('north').onclick = () => { setCentered(false); map.setBearing(0); };
+map.on('dragstart', () => setCentered(false));
+map.getContainer().addEventListener('touchstart', e => { if (e.touches.length > 1) setCentered(false); }, {passive:true});
+
+// Pusula (dururken)
+window.addEventListener('deviceorientationabsolute', e => {
+  if (moving || e.alpha === null) return;
+  const h = (360 - e.alpha + (screen.orientation?.angle || 0)) % 360;
+  if (heading !== null && Math.abs(((h - heading + 540) % 360) - 180) < 4) return;
+  heading = h;
+  recenter();
+});
 
 // Ev ve İş: yalnızca bu telefonda saklanır
 const load = key => { try { return JSON.parse(localStorage.getItem('motorota-' + key)); } catch { return null; } };
