@@ -190,6 +190,11 @@ function decode(str) {
   return out;
 }
 
+// Google Haritalar gibi: "45 dk", "1 sa 5 dk"
+function sure(min) {
+  const m = Math.round(min);
+  return m < 60 ? m + ' dk' : Math.floor(m / 60) + ' sa' + (m % 60 ? ' ' + m % 60 + ' dk' : '');
+}
 const NAMES = {short: 'Kısa', fast: 'Hızlı', bridge: '15 Temmuz', fsm: 'FSM', street: 'Ara sokak'};
 const BRIDGES = {bridge: {lat:41.0451, lon:29.0342}, fsm: {lat:41.0913, lon:29.0615}};
 const TOLL = {bridge: 25, fsm: 25}; // motosiklet, TL (2026)
@@ -257,7 +262,7 @@ async function route() {
       const r = routes[key];
       lines[key] = L.polyline(r.points).addTo(map);
       $(key).disabled = false;
-      $(key).textContent = `${key === best ? '★ ' : ''}${NAMES[key]}: ${r.km.toFixed(1)} km${key === 'street' ? '' : ' · ' + Math.round(r.min) + ' dk'}${TOLL[key] || (key === 'street' && crosses()) ? ' · 25 TL' : ''}`;
+      $(key).textContent = `${key === best ? '★ ' : ''}${NAMES[key]}: ${r.km.toFixed(1)} km${key === 'street' ? '' : ' · ' + sure(r.min)}${TOLL[key] || (key === 'street' && crosses()) ? ' · 25 TL' : ''}`;
     }
     $('follow').disabled = false;
     select(selected);
