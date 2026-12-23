@@ -189,8 +189,13 @@ function decode(str) {
 const NAMES = {short: 'Kısa', fast: 'Hızlı', bridge: '15 Temmuz', fsm: 'FSM', street: 'Ara sokak'};
 const BRIDGES = {bridge: {lat:41.0451, lon:29.0342}, fsm: {lat:41.0913, lon:29.0615}};
 const TOLL = {bridge: 25, fsm: 25}; // motosiklet, TL (2026)
-// Önce mesafe; süre yalnızca birbirine çok yakın rotalar arasında belirleyici (100 TL = 1 km)
-const score = (key, r) => r.km + (key === 'street' ? 0 : r.min * 0.05) + (TOLL[key] || 0) / 100;
+// Ana yollar mesafe + süre dengesiyle karşılaştırılır. Ara sokak ancak yolu %15'ten fazla kısaltırsa önerilir.
+function pickBest(found) {
+  const score = r => r.km + r.min * 0.2;
+  const main = Object.keys(found).filter(k => k !== 'street').sort((a, b) => score(found[a]) - score(found[b]))[0];
+  if (found.street && (!main || found.street.km < found[main].km * 0.85)) return 'street';
+  return main;
+}
 // Rahat sürüş: ara sokaklardan ve sık dönüşten kaçın
 const COMFORT = {use_living_streets: 0, maneuver_penalty: 20, service_penalty: 60};
 // Boğaz'ın hangi yakasında? (yaklaşık sınır)
@@ -241,7 +246,7 @@ async function route() {
       try { found[key] = await fetchRoute(key); } catch {}
     }
     if (id !== request) return;
-    const best = Object.keys(found).sort((a, b) => score(a, found[a]) - score(b, found[b]))[0];
+    const best = pickBest(found);
     if (!best) throw new Error('rota yok');
     routes = found; selected = best;
     for (const key in routes) {
